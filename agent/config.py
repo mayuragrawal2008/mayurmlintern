@@ -88,8 +88,9 @@ def load_config(config_path: str = "config.json") -> Config:
     Automatically loads from .env file.
     """
     # Load .env from project root first (so it works from any directory),
-    # then CWD .env can override if present
-    load_dotenv(_PROJECT_ROOT / ".env")
+    # then CWD .env can override if present.
+    # Set override=False so that existing environment variables take precedence.
+    load_dotenv(_PROJECT_ROOT / ".env", override=False)
     load_dotenv(override=False)
 
     with open(config_path, "r") as f:

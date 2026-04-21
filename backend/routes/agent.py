@@ -53,14 +53,21 @@ AVAILABLE_MODELS = [
         "id": "moonshotai/Kimi-K2.6",
         "label": "Kimi K2.6",
         "provider": "huggingface",
+        "recommended": False,
     },
     {
         "id": "zai-org/GLM-5.1",
         "label": "GLM 5.1",
         "provider": "huggingface",
+        "recommended": False,
+    },
+    {
+        "id": "ollama/qwen3.6",
+        "label": "Qwen 3.6 (Local)",
+        "provider": "ollama",
+        "recommended": False,
     },
 ]
-
 
 def _check_session_access(session_id: str, user: dict[str, Any]) -> None:
     """Verify the user has access to the given session. Raises 403 or 404."""

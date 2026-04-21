@@ -25,6 +25,7 @@ from agent.core.agent_loop import submission_loop
 from agent.core.session import OpType
 from agent.core.tools import ToolRouter
 from agent.utils.reliability_checks import check_training_script_save_pattern
+from agent.utils.ollama_utils import ensure_ollama_readiness
 from agent.utils.terminal_display import (
     get_console,
     print_approval_header,
@@ -59,6 +60,7 @@ SUGGESTED_MODELS = [
     {"id": "MiniMaxAI/MiniMax-M2.7", "label": "MiniMax M2.7"},
     {"id": "moonshotai/Kimi-K2.6", "label": "Kimi K2.6"},
     {"id": "zai-org/GLM-5.1", "label": "GLM 5.1"},
+    {"id": "ollama/qwen3.6", "label": "Qwen 3.6 (Local)"},
 ]
 
 
@@ -807,12 +809,13 @@ async def get_user_input(prompt_session: PromptSession) -> str:
 # Slash commands are defined in terminal_display
 
 
-def _handle_slash_command(
+async def _handle_slash_command(
     cmd: str,
     config,
     session_holder: list,
     submission_queue: asyncio.Queue,
     submission_id: list[int],
+    prompt_session: PromptSession,
 ) -> Submission | None:
     """
     Handle a slash command. Returns a Submission to enqueue, or None if
@@ -865,13 +868,45 @@ def _handle_slash_command(
                 "  • openai/<model>[/dim]"
             )
             return None
+
         normalized = arg.removeprefix("huggingface/")
+        
+        # Check if Ollama is running and model is available
+        if normalized.startswith("ollama/"):
+            if not await ensure_ollama_readiness(normalized, prompt_session):
+                return None
+
         _print_model_preflight(normalized, console)
+
         session = session_holder[0] if session_holder else None
         if session:
             session.update_model(normalized)
         else:
             config.model_name = normalized
+        return None
+
+    if command == "/add-model":
+        if not arg:
+            print("Usage: /add-model <id>")
+            print("Example: /add-model ollama/mistral")
+            return None
+        model_id = arg
+        if not model_id.startswith("ollama/"):
+            model_id = f"ollama/{model_id}"
+        
+        # Check if it's already in suggested models
+        if any(m["id"] == model_id for m in SUGGESTED_MODELS):
+            print(f"Model {model_id} is already available.")
+            return None
+            
+        # Check if Ollama is running and model is available (prompt to pull if not)
+        if not await ensure_ollama_readiness(model_id, prompt_session):
+            return None
+
+        label = model_id.replace("ollama/", "", 1).capitalize() + " (Local)"
+        SUGGESTED_MODELS.append({"id": model_id, "label": label})
+        print(f"Added local model: {model_id}")
+        print(f"Switch to it with: /model {model_id}")
         return None
 
     if command == "/yolo":
@@ -923,20 +958,32 @@ async def main():
     # Create prompt session for input (needed early for token prompt)
     prompt_session = PromptSession()
 
-    # HF token — required, prompt if missing
+    # Load config early to check model name
+    config_path = Path(__file__).parent.parent / "configs" / "main_agent_config.json"
+    config = load_config(config_path)
+
+    # Check if Ollama is running and model is available (prompt to pull if not)
+    if config.model_name.startswith("ollama/"):
+        if not await ensure_ollama_readiness(config.model_name, prompt_session):
+            print("\nExiting: Local model not ready.")
+            return
+
+    # HF token — required for non-local models, prompt if missing
     hf_token = _get_hf_token()
-    if not hf_token:
+    is_local = config.model_name.startswith("ollama/")
+    if not hf_token and not is_local:
         hf_token = await _prompt_and_save_hf_token(prompt_session)
 
     # Resolve username for banner
     hf_user = None
-    try:
-        from huggingface_hub import HfApi
-        hf_user = HfApi(token=hf_token).whoami().get("name")
-    except Exception:
-        pass
+    if hf_token:
+        try:
+            from huggingface_hub import HfApi
+            hf_user = HfApi(token=hf_token).whoami().get("name")
+        except Exception:
+            pass
 
-    print_banner(hf_user=hf_user)
+    print_banner(model=config.model_name, hf_user=hf_user)
 
     # Pre-warm the HF router catalog in the background so /model switches
     # don't block on a network fetch.
@@ -951,10 +998,6 @@ async def main():
     turn_complete_event = asyncio.Event()
     turn_complete_event.set()
     ready_event = asyncio.Event()
-
-    # Start agent loop in background
-    config_path = Path(__file__).parent.parent / "configs" / "main_agent_config.json"
-    config = load_config(config_path)
 
     # Create tool router with local mode
     tool_router = ToolRouter(config.mcpServers, hf_token=hf_token, local_mode=True)
@@ -988,7 +1031,24 @@ async def main():
         )
     )
 
-    await ready_event.wait()
+    # Wait for ready or agent task failure
+    ready_task = asyncio.create_task(ready_event.wait())
+    done, pending = await asyncio.wait(
+        [ready_task, agent_task],
+        return_when=asyncio.FIRST_COMPLETED
+    )
+    if agent_task in done:
+        # Agent task died before ready
+        ready_task.cancel()
+        try:
+            await agent_task
+        except Exception as e:
+            print_error(f"Agent failed to initialize: {e}")
+            listener_task.cancel()
+            return
+    else:
+        # ready_task is done
+        pass
 
     submission_id = [0]
     # Mirrors codex-rs/tui/src/bottom_pane/mod.rs:137
@@ -1083,8 +1143,13 @@ async def main():
 
             # Handle slash commands
             if user_input.strip().startswith("/"):
-                sub = _handle_slash_command(
-                    user_input.strip(), config, session_holder, submission_queue, submission_id
+                sub = await _handle_slash_command(
+                    user_input.strip(),
+                    config,
+                    session_holder,
+                    submission_queue,
+                    submission_id,
+                    prompt_session,
                 )
                 if sub is None:
                     # Command handled locally, loop back for input
@@ -1145,15 +1210,33 @@ async def headless_main(
 
     logging.basicConfig(level=logging.WARNING)
 
+    config_path = Path(__file__).parent.parent / "configs" / "main_agent_config.json"
+    config = load_config(config_path)
+
+    if model:
+        config.model_name = model
+
+    # Check if Ollama is running and model is available
+    if config.model_name.startswith("ollama/"):
+        from prompt_toolkit import PromptSession
+        from agent.utils.ollama_utils import is_ollama_running, is_model_available
+        
+        if not is_ollama_running():
+            print(f"ERROR: Ollama server is not reachable for local model {config.model_name}", file=sys.stderr)
+            sys.exit(1)
+        if not is_model_available(config.model_name):
+            print(f"ERROR: Model {config.model_name} is not available on Ollama. Run 'ollama pull {config.model_name.replace('ollama/', '', 1)}' first.", file=sys.stderr)
+            sys.exit(1)
+
     hf_token = _get_hf_token()
-    if not hf_token:
+    is_local = config.model_name.startswith("ollama/")
+    if not hf_token and not is_local:
         print("ERROR: No HF token found. Set HF_TOKEN or run `huggingface-cli login`.", file=sys.stderr)
         sys.exit(1)
 
-    print(f"HF token loaded", file=sys.stderr)
+    if hf_token:
+        print(f"HF token loaded", file=sys.stderr)
 
-    config_path = Path(__file__).parent.parent / "configs" / "main_agent_config.json"
-    config = load_config(config_path)
     config.yolo_mode = True  # Auto-approve everything in headless mode
 
     if model:
