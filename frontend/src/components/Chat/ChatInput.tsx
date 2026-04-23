@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, KeyboardEvent } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef, type KeyboardEvent, type MouseEvent } from 'react';
 import { Box, TextField, IconButton, CircularProgress, Typography, Menu, MenuItem, ListItemIcon, ListItemText, Chip } from '@mui/material';
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward';
 import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown';
@@ -9,57 +9,89 @@ import ClaudeCapDialog from '@/components/ClaudeCapDialog';
 import { useAgentStore } from '@/store/agentStore';
 import { FIRST_FREE_MODEL_PATH } from '@/utils/model';
 
-// Model configuration
 interface ModelOption {
   id: string;
-  name: string;
+  label: string;
   description: string;
-  modelPath: string;
   avatarUrl: string;
+  providerLabel?: string;
   recommended?: boolean;
 }
 
-const getHfAvatarUrl = (modelId: string) => {
-  const org = modelId.split('/')[0];
-  return `https://huggingface.co/api/avatars/${org}`;
-};
+interface ModelCatalogResponse {
+  current?: string;
+  available?: unknown;
+}
 
-const MODEL_OPTIONS: ModelOption[] = [
+interface SessionResponse {
+  model?: string;
+}
+
+const FALLBACK_MODELS: ModelOption[] = [
   {
-    id: 'kimi-k2.6',
-    name: 'Kimi K2.6',
-    description: 'Novita',
-    modelPath: 'moonshotai/Kimi-K2.6',
-    avatarUrl: getHfAvatarUrl('moonshotai/Kimi-K2.6'),
-    recommended: true,
-  },
-  {
-    id: 'claude-opus',
-    name: 'Claude Opus 4.6',
+    id: 'anthropic/claude-opus-4-6',
+    label: 'Claude Opus 4.6',
     description: 'Anthropic',
-    modelPath: 'anthropic/claude-opus-4-6',
     avatarUrl: 'https://huggingface.co/api/avatars/Anthropic',
+    providerLabel: 'Anthropic',
     recommended: true,
   },
   {
-    id: 'minimax-m2.7',
-    name: 'MiniMax M2.7',
-    description: 'Novita',
-    modelPath: 'MiniMaxAI/MiniMax-M2.7',
-    avatarUrl: getHfAvatarUrl('MiniMaxAI/MiniMax-M2.7'),
+    id: 'MiniMaxAI/MiniMax-M2.7',
+    label: 'MiniMax M2.7',
+    description: 'HF Router',
+    avatarUrl: 'https://huggingface.co/api/avatars/MiniMaxAI',
+    providerLabel: 'Hugging Face Router',
+    recommended: true,
   },
   {
-    id: 'glm-5.1',
-    name: 'GLM 5.1',
-    description: 'Together',
-    modelPath: 'zai-org/GLM-5.1',
-    avatarUrl: getHfAvatarUrl('zai-org/GLM-5.1'),
+    id: 'moonshotai/Kimi-K2.6',
+    label: 'Kimi K2.6',
+    description: 'HF Router',
+    avatarUrl: 'https://huggingface.co/api/avatars/moonshotai',
+    providerLabel: 'Hugging Face Router',
+  },
+  {
+    id: 'zai-org/GLM-5.1',
+    label: 'GLM 5.1',
+    description: 'HF Router',
+    avatarUrl: 'https://huggingface.co/api/avatars/zai-org',
+    providerLabel: 'Hugging Face Router',
   },
 ];
 
-const findModelByPath = (path: string): ModelOption | undefined => {
-  return MODEL_OPTIONS.find(m => m.modelPath === path || path?.includes(m.id));
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  typeof value === 'object' && value !== null
+);
+
+const toModelOption = (value: unknown): ModelOption | null => {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== 'string' || typeof value.label !== 'string') return null;
+
+  const description = typeof value.description === 'string'
+    ? value.description
+    : typeof value.providerLabel === 'string'
+      ? value.providerLabel
+      : '';
+
+  return {
+    id: value.id,
+    label: value.label,
+    description,
+    avatarUrl: typeof value.avatarUrl === 'string'
+      ? value.avatarUrl
+      : 'https://huggingface.co/api/avatars/huggingface',
+    providerLabel: typeof value.providerLabel === 'string' ? value.providerLabel : undefined,
+    recommended: Boolean(value.recommended),
+  };
 };
+
+const makeUnknownModelOption = (modelId: string): ModelOption => ({
+  id: modelId,
+  label: modelId,
+  description: 'Custom model',
+  avatarUrl: 'https://huggingface.co/api/avatars/huggingface',
+});
 
 interface ChatInputProps {
   sessionId?: string;
@@ -70,13 +102,14 @@ interface ChatInputProps {
   placeholder?: string;
 }
 
-const isClaudeModel = (m: ModelOption) => m.modelPath.startsWith('anthropic/');
-const firstFreeModel = () => MODEL_OPTIONS.find(m => !isClaudeModel(m)) ?? MODEL_OPTIONS[0];
+const isClaudeModel = (model: ModelOption) => model.id.startsWith('anthropic/');
 
 export default function ChatInput({ sessionId, onSend, onStop, isProcessing = false, disabled = false, placeholder = 'Ask anything...' }: ChatInputProps) {
   const [input, setInput] = useState('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const [selectedModelId, setSelectedModelId] = useState<string>(MODEL_OPTIONS[0].id);
+  const [modelOptions, setModelOptions] = useState<ModelOption[]>(FALLBACK_MODELS);
+  const [catalogCurrent, setCatalogCurrent] = useState<string>(FALLBACK_MODELS[0].id);
+  const [sessionModel, setSessionModel] = useState<string | null>(null);
   const [modelAnchorEl, setModelAnchorEl] = useState<null | HTMLElement>(null);
   const { quota, refresh: refreshQuota } = useUserQuota();
   // The daily-cap dialog is triggered from two places: (a) a 429 returned
@@ -88,27 +121,58 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
   const setClaudeQuotaExhausted = useAgentStore((s) => s.setClaudeQuotaExhausted);
   const lastSentRef = useRef<string>('');
 
-  // Model is per-session: fetch this tab's current model every time the
-  // session changes. Other tabs keep their own selections independently.
   useEffect(() => {
-    if (!sessionId) return;
     let cancelled = false;
-    apiFetch(`/api/session/${sessionId}`)
-      .then((res) => (res.ok ? res.json() : null))
+
+    apiFetch('/api/config/model')
+      .then((res) => (res.ok ? res.json() as Promise<ModelCatalogResponse> : null))
       .then((data) => {
-        if (cancelled) return;
-        if (data?.model) {
-          const model = findModelByPath(data.model);
-          if (model) setSelectedModelId(model.id);
+        if (cancelled || !data) return;
+
+        const rawAvailable = Array.isArray(data.available) ? data.available : [];
+        const available = rawAvailable
+          .map(toModelOption)
+          .filter((value: ModelOption | null): value is ModelOption => value !== null);
+
+        if (available.length > 0) {
+          setModelOptions(available);
+        }
+        if (typeof data.current === 'string' && data.current) {
+          setCatalogCurrent(data.current);
         }
       })
       .catch(() => { /* ignore */ });
+
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!sessionId) {
+      setSessionModel(null);
+      return;
+    }
+
+    let cancelled = false;
+    apiFetch(`/api/session/${sessionId}`)
+      .then((res) => (res.ok ? res.json() as Promise<SessionResponse> : null))
+      .then((data) => {
+        if (cancelled) return;
+        setSessionModel(typeof data?.model === 'string' && data.model ? data.model : null);
+      })
+      .catch(() => { /* ignore */ });
+
     return () => { cancelled = true; };
   }, [sessionId]);
 
-  const selectedModel = MODEL_OPTIONS.find(m => m.id === selectedModelId) || MODEL_OPTIONS[0];
+  const selectedModelPath = sessionModel ?? catalogCurrent;
+  const selectedModel = useMemo(
+    () => modelOptions.find((model) => model.id === selectedModelPath)
+      ?? (selectedModelPath ? makeUnknownModelOption(selectedModelPath) : null)
+      ?? modelOptions[0]
+      ?? FALLBACK_MODELS[0],
+    [modelOptions, selectedModelPath],
+  );
 
-  // Auto-focus the textarea when the session becomes ready
   useEffect(() => {
     if (!disabled && !isProcessing && inputRef.current) {
       inputRef.current.focus();
@@ -135,8 +199,7 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
   // have started another tab that spent quota).
   useEffect(() => {
     if (sessionId) refreshQuota();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [refreshQuota, sessionId]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
@@ -145,10 +208,10 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
         handleSend();
       }
     },
-    [handleSend]
+    [handleSend],
   );
 
-  const handleModelClick = (event: React.MouseEvent<HTMLElement>) => {
+  const handleModelClick = (event: MouseEvent<HTMLElement>) => {
     setModelAnchorEl(event.currentTarget);
   };
 
@@ -156,16 +219,21 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
     setModelAnchorEl(null);
   };
 
-  const handleSelectModel = async (model: ModelOption) => {
+  const handleSelectModel = async (modelPath: string) => {
     handleModelClose();
     if (!sessionId) return;
+
     try {
       const res = await apiFetch(`/api/session/${sessionId}/model`, {
         method: 'POST',
-        body: JSON.stringify({ model: model.modelPath }),
+        body: JSON.stringify({ model: modelPath }),
       });
-      if (res.ok) setSelectedModelId(model.id);
-    } catch { /* ignore */ }
+      if (res.ok) {
+        setSessionModel(modelPath);
+      }
+    } catch {
+      // ignore
+    }
   };
 
   // Dialog close: just clear the flag. The typed text is already restored.
@@ -178,15 +246,18 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
   const handleUseFreeModel = useCallback(async () => {
     setClaudeQuotaExhausted(false);
     if (!sessionId) return;
-    const free = MODEL_OPTIONS.find(m => m.modelPath === FIRST_FREE_MODEL_PATH)
-      ?? firstFreeModel();
+    const free = modelOptions.find((model) => model.id === FIRST_FREE_MODEL_PATH)
+      ?? modelOptions.find((model) => !isClaudeModel(model))
+      ?? modelOptions[0];
+    if (!free) return;
+
     try {
       const res = await apiFetch(`/api/session/${sessionId}/model`, {
         method: 'POST',
-        body: JSON.stringify({ model: free.modelPath }),
+        body: JSON.stringify({ model: free.id }),
       });
       if (res.ok) {
-        setSelectedModelId(free.id);
+        setSessionModel(free.id);
         const retryText = lastSentRef.current;
         if (retryText) {
           onSend(retryText);
@@ -194,8 +265,10 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
           lastSentRef.current = '';
         }
       }
-    } catch { /* ignore */ }
-  }, [sessionId, onSend, setClaudeQuotaExhausted]);
+    } catch {
+      // ignore
+    }
+  }, [modelOptions, onSend, sessionId, setClaudeQuotaExhausted]);
 
   // Hide the chip until the user has actually burned quota — an unused
   // Opus session shouldn't populate a counter.
@@ -229,9 +302,9 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
             border: '1px solid var(--border)',
             transition: 'box-shadow 0.2s ease, border-color 0.2s ease',
             '&:focus-within': {
-                borderColor: 'var(--accent-yellow)',
-                boxShadow: 'var(--focus)',
-            }
+              borderColor: 'var(--accent-yellow)',
+              boxShadow: 'var(--focus)',
+            },
           }}
         >
           <TextField
@@ -246,27 +319,27 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
             variant="standard"
             inputRef={inputRef}
             InputProps={{
-                disableUnderline: true,
-                sx: {
-                    color: 'var(--text)',
-                    fontSize: '15px',
-                    fontFamily: 'inherit',
-                    padding: 0,
-                    lineHeight: 1.5,
-                    minHeight: { xs: '44px', md: '56px' },
-                    alignItems: 'flex-start',
-                }
+              disableUnderline: true,
+              sx: {
+                color: 'var(--text)',
+                fontSize: '15px',
+                fontFamily: 'inherit',
+                padding: 0,
+                lineHeight: 1.5,
+                minHeight: { xs: '44px', md: '56px' },
+                alignItems: 'flex-start',
+              },
             }}
             sx={{
-                flex: 1,
-                '& .MuiInputBase-root': {
-                    p: 0,
-                    backgroundColor: 'transparent',
-                },
-                '& textarea': {
-                    resize: 'none',
-                    padding: '0 !important',
-                }
+              flex: 1,
+              '& .MuiInputBase-root': {
+                p: 0,
+                backgroundColor: 'transparent',
+              },
+              '& textarea': {
+                resize: 'none',
+                padding: '0 !important',
+              },
             }}
           />
           {isProcessing ? (
@@ -314,7 +387,6 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
           )}
         </Box>
 
-        {/* Powered By Badge */}
         <Box
           onClick={handleModelClick}
           sx={{
@@ -327,8 +399,8 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
             cursor: 'pointer',
             transition: 'opacity 0.2s',
             '&:hover': {
-              opacity: 1
-            }
+              opacity: 1,
+            },
           }}
         >
           <Typography variant="caption" sx={{ fontSize: '10px', color: 'var(--muted-text)', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 500 }}>
@@ -336,16 +408,15 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
           </Typography>
           <img
             src={selectedModel.avatarUrl}
-            alt={selectedModel.name}
+            alt={selectedModel.label}
             style={{ height: '14px', width: '14px', objectFit: 'contain', borderRadius: '2px' }}
           />
           <Typography variant="caption" sx={{ fontSize: '10px', color: 'var(--text)', fontWeight: 600, letterSpacing: '0.02em' }}>
-            {selectedModel.name}
+            {selectedModel.label}
           </Typography>
           <ArrowDropDownIcon sx={{ fontSize: '14px', color: 'var(--muted-text)' }} />
         </Box>
 
-        {/* Model Selection Menu */}
         <Menu
           anchorEl={modelAnchorEl}
           open={Boolean(modelAnchorEl)}
@@ -365,33 +436,33 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
                 border: '1px solid var(--divider)',
                 mb: 1,
                 maxHeight: '400px',
-              }
-            }
+              },
+            },
           }}
         >
-          {MODEL_OPTIONS.map((model) => (
+          {modelOptions.map((model) => (
             <MenuItem
               key={model.id}
-              onClick={() => handleSelectModel(model)}
-              selected={selectedModelId === model.id}
+              onClick={() => handleSelectModel(model.id)}
+              selected={selectedModelPath === model.id}
               sx={{
                 py: 1.5,
                 '&.Mui-selected': {
                   bgcolor: 'rgba(255,255,255,0.05)',
-                }
+                },
               }}
             >
               <ListItemIcon>
                 <img
                   src={model.avatarUrl}
-                  alt={model.name}
+                  alt={model.label}
                   style={{ width: 24, height: 24, borderRadius: '4px', objectFit: 'cover' }}
                 />
               </ListItemIcon>
               <ListItemText
-                primary={
+                primary={(
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                    {model.name}
+                    {model.label}
                     {model.recommended && (
                       <Chip
                         label="Recommended"
@@ -419,10 +490,10 @@ export default function ChatInput({ sessionId, onSend, onStop, isProcessing = fa
                       />
                     )}
                   </Box>
-                }
-                secondary={model.description}
+                )}
+                secondary={model.description || model.providerLabel}
                 secondaryTypographyProps={{
-                  sx: { fontSize: '12px', color: 'var(--muted-text)' }
+                  sx: { fontSize: '12px', color: 'var(--muted-text)' },
                 }}
               />
             </MenuItem>
